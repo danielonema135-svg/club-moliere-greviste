@@ -1,0 +1,2271 @@
+{
+  "learners": {
+    "LRNTEST123": {
+      "name": "Apprenant",
+      "created": 1786706371.998229,
+      "lessons_done": [
+        "fp01"
+      ],
+      "quiz": [
+        {
+          "game": "Test",
+          "score": 7,
+          "total": 10,
+          "ts": 1786706372.0053217
+        }
+      ],
+      "score_total": 7
+    }
+  }
+}
+# Déploiement automatique sur Render.com
+# Fichier "Blueprint" : après l'avoir uploadé sur GitHub, Render lit ce fichier
+# et configure tout tout seul (un seul clic).
+services:
+  - type: web
+    name: club-moliere-grevisse
+    runtime: python
+    buildCommand: "pip install -r requirements.txt"
+    startCommand: "gunicorn -w 2 -b 0.0.0.0:8080 server:app"
+    plan: free
+    healthCheckPath: /api/health
+
+flask>=3.0
+flask-cors>=4.0
+flask-socketio>=5.3
+simple-websocket>=1.0
+gunicorn>=21.0
+
+"""
+Club des amis de Molière et Grévisse — Serveur principal (PWA)
+================================================================
+Serveur Flask + Flask-SocketIO qui :
+  * Sert l'application PWA (front) + service worker pour le hors-ligne.
+  * Expose une API REST publique (matières, leçons, jeux, leçon du jour).
+  * Expose une API privée (protégée par mot de passe admin) pour CRUD.
+  * Permet l'UPLOAD de fichiers audio/vidéo/images par l'admin.
+  * Suit la PROGRESSION des apprenants (leçons terminées, scores quiz).
+  * Gère des COMPÉTITIONS EN TEMPS RÉEL (arbitrage admin via WebSockets).
+Toute modification côté admin est écrite dans db.json ; les clients
+rechargent les données depuis le serveur => impact immédiat sur toutes
+les applications installées (Android, iPhone, PC).
+"""
+import json, os, time, secrets, hashlib
+from functools import wraps
+from flask import Flask, jsonify, request, send_from_directory, abort
+from flask_cors import CORS
+from flask_socketio import SocketIO, join_room
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(BASE, "db.json")
+PROG_PATH = os.path.join(BASE, "progress.json")
+UPLOAD_DIR = os.path.join(BASE, "static", "uploads")
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+app = Flask(__name__, static_folder="static", static_url_path="/static")
+app.config["SECRET_KEY"] = "molievre-club-secret"
+CORS(app, resources={r"/api/*": {"origins": "*"}})
+socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading")
+
+# --- Robustesse : jamais de crash affiché à l'utilisateur ---
+@app.errorhandler(500)
+def _err500(e):
+    return jsonify({"error": "Erreur serveur — veuillez réessayer dans un instant."}), 500
+
+@app.errorhandler(404)
+def _err404(e):
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "Ressource introuvable"}), 404
+    return send_from_directory(app.static_folder, "index.html")
+
+# ---------- Sécurité admin ----------
+ADMIN_USER = os.environ.get("ADMIN_USER", "admin")
+ADMIN_PASS = os.environ.get("ADMIN_PASS", "molier2026")
+ADMIN_TOKENS = {}
+ADMIN_TOKEN_EXP = {}
+
+def _hash(pw):
+    return hashlib.sha256(pw.encode()).hexdigest()
+
+def load_db():
+    if not os.path.exists(DB_PATH):
+        return {"subjects": [], "lessons": [], "games": [], "settings": {}}
+    with open(DB_PATH, encoding="utf-8") as f:
+        return json.load(f)
+
+def save_db(db):
+    tmp = DB_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(db, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, DB_PATH)
+
+def load_prog():
+    if not os.path.exists(PROG_PATH):
+        return {"learners": {}}
+    with open(PROG_PATH, encoding="utf-8") as f:
+        return json.load(f)
+
+def save_prog(p):
+    tmp = PROG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(p, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, PROG_PATH)
+
+def require_admin(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        auth = request.headers.get("Authorization", "")
+        token = auth.replace("Bearer ", "") if auth.startswith("Bearer ") else ""
+        if token not in ADMIN_TOKENS:
+            return jsonify({"error": "Non autorisé — connexion admin requise"}), 401
+        if ADMIN_TOKEN_EXP.get(token, 0) < time.time():
+            ADMIN_TOKENS.pop(token, None)
+            return jsonify({"error": "Session expirée — reconnectez-vous"}), 401
+        return fn(*args, **kwargs)
+    return wrapper
+
+# =========================================================
+# Routes publiques
+# =========================================================
+@app.route("/")
+def index():
+    return send_from_directory(app.static_folder, "index.html")
+
+@app.route("/sw.js")
+def sw():
+    return send_from_directory(app.static_folder, "sw.js", mimetype="application/javascript")
+
+@app.route("/manifest.webmanifest")
+def manifest():
+    return send_from_directory(app.static_folder, "manifest.webmanifest", mimetype="application/manifest+json")
+
+@app.route("/api/health")
+def health():
+    return jsonify({"ok": True, "name": "Club des amis de Molière et Grévisse", "time": time.time()})
+
+# --- Accès aux leçons (verrouillage dur côté serveur) ---
+def _auth_learner():
+    auth = request.headers.get("Authorization", "")
+    token = auth.replace("Bearer ", "") if auth.startswith("Bearer ") else ""
+    acc = load_accounts()
+    if not acc:
+        return None, None, None
+    for u, L in acc["learners"].items():
+        if L.get("token") == token:
+            return acc, u, L
+    return None, None, None
+
+def _trial_active(acc):
+    s = _sub_settings()
+    now = time.time()
+    return acc.get("created", now) + int(s.get("trial_days", 3)) * 86400 > now
+
+def _has_sub_for(acc, subject_id, level):
+    now = time.time()
+    for sub in acc.get("subs", []):
+        if sub.get("until", 0) > now and sub.get("subject_id") == subject_id:
+            sl = sub.get("level", "*")
+            if sl == "*" or (level and sl == level):
+                return True
+    return False
+
+def _can_access_lesson(acc, lesson):
+    if not acc:
+        return False
+    if _trial_active(acc):
+        return True
+    if not lesson.get("published", True):
+        return False
+    return _has_sub_for(acc, lesson.get("subject_id"), lesson.get("level"))
+
+def _lesson_payload(lesson, accessible):
+    """Retourne la leçon complète si accessible, sinon une version 'verrouillée'
+    SANS contenu (sections, exercices, média) -> protection réelle."""
+    if accessible:
+        return lesson
+    return {"id": lesson["id"], "subject_id": lesson.get("subject_id", ""),
+            "level": lesson.get("level", "Tous"), "title": lesson.get("title", ""),
+            "type": lesson.get("type", "text"), "locked": True}
+
+@app.route("/api/bootstrap")
+def bootstrap():
+    db = load_db()
+    _, _, acc = _auth_learner()
+    lessons_pub = [l for l in db["lessons"] if l.get("published", True)]
+    lessons = [_lesson_payload(l, _can_access_lesson(acc, l)) for l in lessons_pub]
+    ldj = _resolve_lecon_du_jour(db, acc)
+    return jsonify({
+        "subjects": db["subjects"],
+        "lessons": lessons,
+        "games": db["games"],
+        "settings": db.get("settings", {}),
+        "lecon_du_jour": ldj,
+        "splash": db.get("settings", {}).get("splash", True),
+        "access": _learner_access(acc) if acc else {"status": "anon", "unlocked": False},
+    })
+
+def _resolve_lecon_du_jour(db, acc=None):
+    today = time.strftime("%Y-%m-%d")
+    s = db.get("settings", {})
+    chosen = None
+    if s.get("lecon_du_jour") and s["lecon_du_jour"].get("id"):
+        for l in db["lessons"]:
+            if l["id"] == s["lecon_du_jour"]["id"]:
+                chosen = l; break
+    if not chosen:
+        for l in db["lessons"]:
+            if l.get("published", True):
+                chosen = l; break
+    if not chosen:
+        return {"date": today, "lesson": None}
+    return {"date": today, "lesson": _lesson_payload(chosen, _can_access_lesson(acc, chosen))}
+
+@app.route("/api/lessons/<lid>")
+def lesson_detail(lid):
+    db = load_db()
+    for l in db["lessons"]:
+        if l["id"] == lid:
+            _, _, acc = _auth_learner()
+            if _can_access_lesson(acc, l):
+                return jsonify(l)
+            # verrouillé -> on ne renvoie PAS le contenu
+            return jsonify({"error": "Leçon verrouillée — abonnement requis",
+                            "locked": True,
+                            "lesson": _lesson_payload(l, False)}), 403
+    return jsonify({"error": "Leçon introuvable"}), 404
+
+# =========================================================
+# Progression des apprenants
+# =========================================================
+def _get_learner(learner_id):
+    p = load_prog()
+    if learner_id not in p["learners"]:
+        p["learners"][learner_id] = {"name": "Apprenant", "created": time.time(),
+                                     "lessons_done": [], "quiz": [], "score_total": 0}
+        save_prog(p)
+    return p
+
+@app.route("/api/progress/<learner_id>")
+def progress_get(learner_id):
+    p = _get_learner(learner_id)
+    return jsonify(p["learners"][learner_id])
+
+@app.route("/api/progress/<learner_id>/name", methods=["POST"])
+def progress_name(learner_id):
+    data = request.get_json(force=True, silent=True) or {}
+    p = _get_learner(learner_id)
+    if data.get("name"):
+        p["learners"][learner_id]["name"] = data["name"][:50]
+        save_prog(p)
+    return jsonify(p["learners"][learner_id])
+
+@app.route("/api/progress/<learner_id>/lesson", methods=["POST"])
+def progress_lesson(learner_id):
+    data = request.get_json(force=True, silent=True) or {}
+    p = _get_learner(learner_id)
+    lid = data.get("lesson_id")
+    if lid and lid not in p["learners"][learner_id]["lessons_done"]:
+        p["learners"][learner_id]["lessons_done"].append(lid)
+        save_prog(p)
+    return jsonify(p["learners"][learner_id])
+
+@app.route("/api/progress/<learner_id>/quiz", methods=["POST"])
+def progress_quiz(learner_id):
+    data = request.get_json(force=True, silent=True) or {}
+    p = _get_learner(learner_id)
+    L = p["learners"][learner_id]
+    score = int(data.get("score", 0)); total = int(data.get("total", 0))
+    L["quiz"].append({"game": data.get("game", ""), "score": score, "total": total, "ts": time.time()})
+    L["score_total"] += score
+    save_prog(p)
+    return jsonify(L)
+
+@app.route("/api/admin/stats")
+@require_admin
+def admin_stats():
+    p = load_prog()
+    return jsonify({"learners": p["learners"], "count": len(p["learners"])})
+
+# =========================================================
+# Upload de fichiers (audio / vidéo / images) par l'admin
+# =========================================================
+ALLOWED_EXT = {".mp3", ".wav", ".m4a", ".ogg", ".opus", ".flac", ".aac",
+               ".mp4", ".webm", ".ogv", ".mov",
+               ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"}
+MAX_UPLOAD = 200 * 1024 * 1024  # 200 Mo
+
+@app.route("/api/admin/upload", methods=["POST"])
+@require_admin
+def upload_file():
+    if "file" not in request.files:
+        return jsonify({"error": "Aucun fichier (champ 'file')"}), 400
+    f = request.files["file"]
+    ext = os.path.splitext(f.filename)[1].lower()
+    if ext not in ALLOWED_EXT:
+        return jsonify({"error": f"Extension {ext} non autorisée"}), 400
+    # sécuriser le nom
+    safe = "m" + secrets.token_hex(6) + ext
+    dest = os.path.join(UPLOAD_DIR, safe)
+    f.save(dest)
+    url = "/static/uploads/" + safe
+    return jsonify({"url": url, "size": os.path.getsize(dest)}), 201
+
+# =========================================================
+# Auth admin
+# =========================================================
+@app.route("/api/admin/login", methods=["POST"])
+def admin_login():
+    data = request.get_json(force=True, silent=True) or {}
+    u = data.get("username"); p = data.get("password")
+    if u == ADMIN_USER and _hash(p) == _hash(ADMIN_PASS):
+        token = secrets.token_hex(24)
+        ADMIN_TOKENS[token] = u
+        ADMIN_TOKEN_EXP[token] = time.time() + 8 * 3600
+        return jsonify({"token": token, "user": u})
+    return jsonify({"error": "Identifiants incorrects"}), 401
+
+@app.route("/api/admin/logout", methods=["POST"])
+@require_admin
+def admin_logout():
+    auth = request.headers.get("Authorization", "").replace("Bearer ", "")
+    ADMIN_TOKENS.pop(auth, None)
+    return jsonify({"ok": True})
+
+@app.route("/api/admin/session")
+@require_admin
+def admin_session():
+    return jsonify({"ok": True, "user": ADMIN_USER})
+
+# =========================================================
+# CRUD admin
+# =========================================================
+@app.route("/api/admin/lessons", methods=["POST"])
+@require_admin
+def create_lesson():
+    data = request.get_json(force=True, silent=True) or {}
+    db = load_db()
+    if not data.get("title"):
+        return jsonify({"error": "Titre requis"}), 400
+    lesson = {
+        "id": data.get("id") or f"L{int(time.time()*1000)}",
+        "subject_id": data.get("subject_id", ""),
+        "level": data.get("level", "Tous"),
+        "title": data["title"],
+        "type": data.get("type", "text"),
+        "media_urls": data.get("media_urls", []),
+        "sections": data.get("sections", []),
+        "exercises": data.get("exercises", []),
+        "games": data.get("games", []),
+        "published": data.get("published", True),
+        "created": time.time(),
+    }
+    db["lessons"].append(lesson)
+    save_db(db)
+    return jsonify(lesson), 201
+
+@app.route("/api/admin/lessons/<lid>", methods=["PUT"])
+@require_admin
+def update_lesson(lid):
+    data = request.get_json(force=True, silent=True) or {}
+    db = load_db()
+    for i, l in enumerate(db["lessons"]):
+        if l["id"] == lid:
+            for k in ("subject_id","level","title","type","media_urls","sections","exercises","games","published"):
+                if k in data:
+                    db["lessons"][i][k] = data[k]
+            save_db(db)
+            return jsonify(db["lessons"][i])
+    return jsonify({"error": "Leçon introuvable"}), 404
+
+@app.route("/api/admin/lessons/<lid>", methods=["DELETE"])
+@require_admin
+def delete_lesson(lid):
+    db = load_db()
+    before = len(db["lessons"])
+    db["lessons"] = [l for l in db["lessons"] if l["id"] != lid]
+    if len(db["lessons"]) == before:
+        return jsonify({"error": "Leçon introuvable"}), 404
+    save_db(db)
+    return jsonify({"ok": True, "deleted": lid})
+
+@app.route("/api/admin/games", methods=["POST"])
+@require_admin
+def create_game():
+    data = request.get_json(force=True, silent=True) or {}
+    db = load_db()
+    game = {"id": data.get("id") or f"G{int(time.time()*1000)}",
+            "name": data.get("name", "Jeu sans nom"), "type": data.get("type", "quiz"),
+            "config": data.get("config", {}), "published": data.get("published", True)}
+    db["games"].append(game)
+    save_db(db)
+    return jsonify(game), 201
+
+@app.route("/api/admin/games/<gid>", methods=["DELETE"])
+@require_admin
+def delete_game(gid):
+    db = load_db()
+    before = len(db["games"])
+    db["games"] = [g for g in db["games"] if g["id"] != gid]
+    if len(db["games"]) == before:
+        return jsonify({"error": "Jeu introuvable"}), 404
+    save_db(db)
+    return jsonify({"ok": True, "deleted": gid})
+
+@app.route("/api/admin/settings", methods=["PUT"])
+@require_admin
+def set_settings():
+    data = request.get_json(force=True, silent=True) or {}
+    db = load_db()
+    # les prix par module sont stockés sur les matières elles-mêmes
+    prices = data.pop("subject_prices", None)
+    if prices:
+        for s in db["subjects"]:
+            if s["id"] in prices and prices[s["id"]] is not None:
+                s["price"] = int(prices[s["id"]])
+    db.setdefault("settings", {}).update(data)
+    save_db(db)
+    return jsonify({"ok": True, "settings": db["settings"], "subjects": db["subjects"]})
+
+# =========================================================
+# COMPÉTITIONS EN TEMPS RÉEL (WebSockets / SocketIO)
+# =========================================================
+# Structure : competitions = { code: { name, admin_sid, teams:{name:{points, joined}}, questions:[], phase } }
+competitions = {}
+
+@socketio.on("connect")
+def ws_connect():
+    pass
+
+@socketio.on("comp_create")
+def ws_create(data):
+    """Admin crée une compétition -> génère un code court."""
+    code = (data.get("code") or str(secrets.randbelow(9000)+1000))
+    competitions[code] = {"name": data.get("name", "Compétition"), "admin_sid": request.sid,
+                          "teams": {}, "phase": "lobby", "sids": {request.sid}}
+    socketio.emit("comp_created", {"code": code, "name": competitions[code]["name"]}, to=request.sid)
+    join_room(f"comp_{code}")
+
+@socketio.on("comp_join")
+def ws_join(data):
+    """Une équipe rejoint une compétition via son code."""
+    code = data.get("code", ""); team = (data.get("team") or "").strip()
+    comp = competitions.get(code)
+    if not comp:
+        return socketio.emit("error", {"msg": "Code compétition introuvable"}, to=request.sid)
+    if not team:
+        return socketio.emit("error", {"msg": "Nom d'équipe requis"}, to=request.sid)
+    if team not in comp["teams"]:
+        comp["teams"][team] = {"points": 0, "sid": request.sid}
+    else:
+        comp["teams"][team]["sid"] = request.sid
+    comp["sids"].add(request.sid)
+    join_room(f"comp_{code}")
+    socketio.emit("comp_joined", {"code": code, "name": comp["name"]}, to=request.sid)
+    _broadcast_leaderboard(code)
+
+@socketio.on("comp_start")
+def ws_start(data):
+    code = data.get("code")
+    comp = competitions.get(code)
+    if comp and comp["admin_sid"] == request.sid:
+        comp["phase"] = "running"
+        for sid in list(comp.get("sids", set())):
+            socketio.emit("comp_started", {"code": code}, to=sid)
+
+@socketio.on("comp_question")
+def ws_question(data):
+    code = data.get("code"); comp = competitions.get(code)
+    if comp and comp["admin_sid"] == request.sid:
+        q = data.get("text", "")
+        for sid in list(comp.get("sids", set())):
+            socketio.emit("comp_question", {"q": q, "ts": time.time()}, to=sid)
+
+@socketio.on("comp_answer")
+def ws_answer(data):
+    """Une équipe soumet sa réponse -> l'admin la voit en direct."""
+    code = data.get("code"); comp = competitions.get(code)
+    if comp:
+        socketio.emit("comp_answer", {"team": data.get("team"), "text": data.get("text")},
+                      to=comp["admin_sid"])
+
+@socketio.on("comp_score")
+def ws_score(data):
+    """L'admin attribue des points à une équipe -> leaderboard temps réel."""
+    code = data.get("code"); comp = competitions.get(code)
+    if comp and comp["admin_sid"] == request.sid:
+        team = data.get("team"); delta = int(data.get("delta", 0))
+        if team in comp["teams"]:
+            comp["teams"][team]["points"] += delta
+        _broadcast_leaderboard(code)
+
+@socketio.on("comp_buzz")
+def ws_buzz(data):
+    """Une équipe « buzz » pour répondre -> l'admin est notifié."""
+    code = data.get("code"); comp = competitions.get(code)
+    if comp:
+        socketio.emit("comp_buzz", {"team": data.get("team")}, to=comp["admin_sid"])
+
+@socketio.on("comp_end")
+def ws_end(data):
+    code = data.get("code"); comp = competitions.get(code)
+    if comp and comp["admin_sid"] == request.sid:
+        comp["phase"] = "ended"
+        for sid in list(comp.get("sids", set())):
+            socketio.emit("comp_ended", {"code": code}, to=sid)
+        _broadcast_leaderboard(code)
+
+def _broadcast_leaderboard(code):
+    comp = competitions.get(code)
+    if not comp:
+        return
+    ranking = sorted(comp["teams"].items(), key=lambda kv: -kv[1]["points"])
+    board = [{"team": t, "points": v["points"]} for t, v in ranking]
+    for sid in list(comp.get("sids", set())):
+        socketio.emit("comp_leaderboard", {"code": code, "board": board}, to=sid)
+
+# =========================================================
+# COMPTES APPRENANTS + ABONNEMENT + PAIEMENT MOBILE
+# =========================================================
+# Coûts / réglages d'abonnement (modifiables par l'admin dans les réglages)
+#   trial_days  : durée de l'essai gratuit (défaut 3)
+#   price_fc    : prix affiché (ex. en Francs Congolais)
+#   sub_days    : durée de l'abonnement débloqué par paiement validé (défaut 30)
+#   mpesa       : numéro M-Pesa (destination affichée)
+#   orange      : numéro Orange Money (destination affichée)
+#   whatsapp    : numéro WhatsApp du club (support)
+ACCOUNTS_PATH = os.path.join(BASE, "accounts.json")
+
+def load_accounts():
+    if not os.path.exists(ACCOUNTS_PATH):
+        return {"learners": {}, "payments": []}
+    with open(ACCOUNTS_PATH, encoding="utf-8") as f:
+        return json.load(f)
+
+def save_accounts(a):
+    tmp = ACCOUNTS_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(a, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, ACCOUNTS_PATH)
+
+def _sub_settings():
+    db = load_db()
+    s = db.get("settings", {})
+    return {
+        "trial_days": int(s.get("trial_days", 3)),
+        "mpesa": s.get("mpesa", "+243 82 59 011 17"),
+        "orange": s.get("orange", "+243 89 44 36 77 4"),
+        "whatsapp": s.get("whatsapp", "+243 89 44 36 77 4"),
+        "currency": s.get("currency", "FC"),
+    }
+
+def _learner_access(acc):
+    """Calcule le statut global d'accès d'un apprenant (pour l'affichage).
+    L'accès réel à CHAQUE leçon est géré par _can_access_lesson."""
+    now = time.time()
+    created = acc.get("created", now)
+    trial_days = _sub_settings()["trial_days"]
+    trial_end = created + trial_days * 86400
+    if now < trial_end:
+        return {"status": "trial", "trial_end": trial_end, "unlocked": True,
+                "remaining_trial_days": max(0, int((trial_end - now) / 86400)),
+                "subs": _subs_view(acc)}
+    active = [s for s in acc.get("subs", []) if s.get("until", 0) > now]
+    if active:
+        min_until = min(s["until"] for s in active)
+        return {"status": "subscribed", "unlocked": True, "trial_end": trial_end,
+                "days_left": int((min_until - now) / 86400), "subs": _subs_view(acc)}
+    return {"status": "locked", "unlocked": False, "trial_end": trial_end,
+            "subs": _subs_view(acc)}
+
+def _subs_view(acc):
+    now = time.time()
+    return [{**s, "active": s.get("until", 0) > now} for s in acc.get("subs", [])]
+
+@app.route("/api/auth/register", methods=["POST"])
+def auth_register():
+    data = request.get_json(force=True, silent=True) or {}
+    username = (data.get("username") or "").strip()
+    password = data.get("password") or ""
+    name = (data.get("name") or username).strip()
+    if len(username) < 3 or len(password) < 4:
+        return jsonify({"error": "Nom d'utilisateur (3+ car.) et mot de passe (4+ car.) requis"}), 400
+    acc = load_accounts()
+    if username in acc["learners"]:
+        return jsonify({"error": "Ce nom d'utilisateur existe déjà"}), 409
+    token = secrets.token_hex(24)
+    acc["learners"][username] = {"username": username, "name": name,
+                                 "pass": _hash(password), "token": token,
+                                 "created": time.time(), "subs": []}
+    save_accounts(acc)
+    return jsonify({"token": token, "username": username, "name": name,
+                    "access": _learner_access(acc["learners"][username]),
+                    "settings": _sub_settings(),
+                    "subjects": load_db()["subjects"]}), 201
+
+@app.route("/api/auth/login", methods=["POST"])
+def auth_login():
+    data = request.get_json(force=True, silent=True) or {}
+    username = (data.get("username") or "").strip()
+    password = data.get("password") or ""
+    acc = load_accounts()
+    L = acc["learners"].get(username)
+    if not L or L["pass"] != _hash(password):
+        return jsonify({"error": "Identifiants incorrects"}), 401
+    L["token"] = secrets.token_hex(24)
+    save_accounts(acc)
+    return jsonify({"token": L["token"], "username": username, "name": L["name"],
+                    "access": _learner_access(L), "settings": _sub_settings(),
+                    "subjects": load_db()["subjects"]})
+
+@app.route("/api/me")
+def auth_me():
+    acc, u, L = _auth_learner()
+    if not L:
+        return jsonify({"error": "Non connecté"}), 401
+    return jsonify({"username": u, "name": L["name"], "access": _learner_access(L),
+                    "settings": _sub_settings(), "subjects": load_db()["subjects"]})
+
+@app.route("/api/auth/logout", methods=["POST"])
+def auth_logout():
+    acc, u, L = _auth_learner()
+    if L:
+        L["token"] = ""
+        save_accounts(acc)
+    return jsonify({"ok": True})
+
+# ----- Paiement mobile -----
+@app.route("/api/payment/request", methods=["POST"])
+def payment_request():
+    """Le client soumet sa demande d'abonnement à UN module, pour UNE durée.
+    Il choisit le module + le niveau + le nombre de mois, voit le montant,
+    paie depuis son téléphone, puis saisit SON numéro + le code reçu par SMS.
+    L'admin valide après réception du message de paiement.
+    """
+    acc, u, L = _auth_learner()
+    if not L:
+        return jsonify({"error": "Veuillez vous connecter"}), 401
+    data = request.get_json(force=True, silent=True) or {}
+    method = data.get("method") or "M-Pesa"
+    phone = (data.get("phone") or "").strip()          # numéro DU CLIENT
+    txref = (data.get("txref") or "").strip()          # code SMS de confirmation
+    subject_id = data.get("subject_id") or ""
+    level = data.get("level") or "*"
+    months = int(data.get("months") or 1)
+    if months < 1 or months > 12:
+        return jsonify({"error": "Durée invalide (1 à 12 mois)"}), 400
+    db = load_db()
+    subj = next((s for s in db["subjects"] if s["id"] == subject_id), None)
+    if not subj:
+        return jsonify({"error": "Module introuvable"}), 400
+    if len(phone) < 8:
+        return jsonify({"error": "Veuillez saisir votre numéro mobile"}), 400
+    if not txref:
+        return jsonify({"error": "Veuillez indiquer le code de votre message de confirmation de paiement"}), 400
+    unit = float(subj.get("price", 0))
+    amount = int(round(unit * months))
+    pid = "PAY" + str(int(time.time() * 1000))
+    pay = {"id": pid, "username": u, "name": L["name"],
+           "subject_id": subject_id, "subject_name": subj["name"],
+           "level": level, "months": months, "unit": unit, "amount": amount,
+           "method": method, "phone": phone, "txref": txref,
+           "created": time.time(), "status": "pending"}
+    acc["payments"].append(pay)
+    save_accounts(acc)
+    return jsonify({"ok": True, "payment": pay, "amount": amount}), 201
+
+@app.route("/api/payment/status")
+def payment_status():
+    acc, u, L = _auth_learner()
+    if not L:
+        return jsonify({"error": "Non connecté"}), 401
+    mine = [p for p in acc["payments"] if p["username"] == u]
+    mine.sort(key=lambda p: -p["created"])
+    return jsonify({"payments": mine, "access": _learner_access(L),
+                    "subjects": load_db()["subjects"]})
+
+# ----- Admin : valider les paiements -----
+@app.route("/api/admin/payments")
+@require_admin
+def admin_payments():
+    acc = load_accounts()
+    pays = sorted(acc["payments"], key=lambda p: p["created"], reverse=True)
+    return jsonify({"payments": pays})
+
+@app.route("/api/admin/payments/<pid>", methods=["POST"])
+@require_admin
+def admin_payment_validate(pid):
+    data = request.get_json(force=True, silent=True) or {}
+    action = data.get("action", "approve")   # approve | reject
+    acc = load_accounts()
+    for pay in acc["payments"]:
+        if pay["id"] == pid:
+            pay["status"] = "approved" if action == "approve" else "rejected"
+            pay["decided_at"] = time.time()
+            if action == "approve":
+                L = acc["learners"].get(pay["username"])
+                if L:
+                    # Abonnement par module + durée en mois
+                    months = int(pay.get("months", 1))
+                    base = max(time.time(), L.get("sub_until", 0))
+                    # une seule sub par (module, niveau) -> on étend
+                    found = False
+                    for sub in L.setdefault("subs", []):
+                        if sub["subject_id"] == pay["subject_id"] and sub["level"] == pay["level"]:
+                            sub["until"] = base + months * 30 * 86400
+                            sub["amount"] = pay.get("amount", 0)
+                            found = True
+                            break
+                    if not found:
+                        L["subs"].append({"subject_id": pay["subject_id"],
+                                          "level": pay["level"],
+                                          "months": months,
+                                          "amount": pay.get("amount", 0),
+                                          "until": base + months * 30 * 86400})
+            save_accounts(acc)
+            return jsonify({"ok": True, "payment": pay})
+    return jsonify({"error": "Paiement introuvable"}), 404
+
+# ----- Admin : abonnements des apprenants + gestion manuelle -----
+@app.route("/api/admin/subs")
+@require_admin
+def admin_subs():
+    acc = load_accounts()
+    out = {}
+    for u, L in acc["learners"].items():
+        out[u] = {"name": L.get("name", u), "created": L.get("created"),
+                  "access": _learner_access(L)}
+    return jsonify({"learners": out, "count": len(out)})
+
+@app.route("/api/admin/subs/add", methods=["POST"])
+@require_admin
+def admin_sub_add():
+    """L'admin crée/étend manuellement un abonnement (paiement reçu hors app)."""
+    data = request.get_json(force=True, silent=True) or {}
+    acc = load_accounts()
+    u = data.get("username"); L = acc["learners"].get(u)
+    if not L:
+        return jsonify({"error": "Apprenant introuvable"}), 404
+    subject_id = data.get("subject_id"); months = int(data.get("months", 1))
+    level = data.get("level", "*")
+    db = load_db()
+    if not any(s["id"] == subject_id for s in db["subjects"]):
+        return jsonify({"error": "Module introuvable"}), 400
+    base = max(time.time(), L.get("sub_until", 0))
+    found = False
+    for sub in L.setdefault("subs", []):
+        if sub["subject_id"] == subject_id and sub["level"] == level:
+            sub["until"] = base + months * 30 * 86400; found = True; break
+    if not found:
+        L["subs"].append({"subject_id": subject_id, "level": level, "months": months,
+                          "amount": 0, "until": base + months * 30 * 86400})
+    save_accounts(acc)
+    return jsonify({"ok": True, "access": _learner_access(L)})
+
+# =========================================================
+# Lancement
+# =========================================================
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 8080))
+    socketio.run(app, host="0.0.0.0", port=port, debug=False, allow_unsafe_werkzeug=True)
+
+{
+  "learners": {},
+  "payments": []
+}
+{
+  "subjects": [
+    {
+      "id": "fp",
+      "name": "Français parlé",
+      "emoji": "🗣️",
+      "color": "#e2a84b",
+      "desc": "De zéro à la maîtrise, étape par étape. Jeux, contes, scènes animées basés sur la leçon du jour.",
+      "price": 28000,
+      "levels": [
+        "Débutant",
+        "Intermédiaire",
+        "Professionnel"
+      ]
+    },
+    {
+      "id": "fe",
+      "name": "Français écrit",
+      "emoji": "✍️",
+      "color": "#38bdf8",
+      "desc": "Orthographe, grammaire, rédaction, dissertation. Exercices résolus et non résolus.",
+      "price": 14000,
+      "levels": [
+        "Débutant",
+        "Intermédiaire"
+      ]
+    },
+    {
+      "id": "pro",
+      "name": "Français professionnel",
+      "emoji": "💼",
+      "color": "#34d399",
+      "desc": "CV, entretien, français des affaires, prise de parole en public.",
+      "price": 14000,
+      "levels": [
+        "Professionnel"
+      ]
+    },
+    {
+      "id": "lat",
+      "name": "Latin",
+      "emoji": "🏛️",
+      "color": "#a78bfa",
+      "desc": "Des débutants aux professionnels. 1re à 4e des humanités littéraires, César, Cicéron.",
+      "price": 42000,
+      "levels": [
+        "1ère",
+        "2ème",
+        "3ème",
+        "4ème"
+      ]
+    },
+    {
+      "id": "fig",
+      "name": "Figures de style",
+      "emoji": "🎨",
+      "color": "#fb7185",
+      "desc": "Les figures de style expliquées avec des exemples et des exercices.",
+      "price": 14000,
+      "levels": [
+        "Tous"
+      ]
+    },
+    {
+      "id": "exetat",
+      "name": "Simulation examens d'État",
+      "emoji": "🎯",
+      "color": "#fbbf24",
+      "desc": "Dissertation, session ordinaire, remplissage d'items, sujets types.",
+      "price": 22000,
+      "levels": [
+        "Tous"
+      ]
+    },
+    {
+      "id": "philo",
+      "name": "Philosophie",
+      "emoji": "🤔",
+      "color": "#818cf8",
+      "desc": "Socrate, Platon, Descartes, sagesse africaine, dissertation philo.",
+      "price": 14000,
+      "levels": [
+        "Tous"
+      ]
+    },
+    {
+      "id": "litt",
+      "name": "Littérature négro-africaine",
+      "emoji": "📖",
+      "color": "#f472b6",
+      "desc": "Négritude (Césaire, Senghor), auteurs congolais, analyse d'œuvres.",
+      "price": 14000,
+      "levels": [
+        "Tous"
+      ]
+    }
+  ],
+  "lessons": [
+    {
+      "id": "fp00",
+      "subject_id": "fp",
+      "level": "Tous",
+      "title": "Le français en RDC : notre langue d'union et de transmission",
+      "type": "image",
+      "media_urls": [
+        "img/fr_rdc_importance.png"
+      ],
+      "sections": [
+        {
+          "heading": "D'où vient le français en RDC ?",
+          "body": "Le français s'est enraciné en RDC dès l'époque coloniale, mais il est devenu véritablement nôtre : c'est la langue qui unit les Congolais au-delà des frontières linguistiques (kikongo, lingala, swahili, tshiluba). Depuis l'indépendance en 1960, il est la langue officielle de la République Démocratique du Congo."
+        },
+        {
+          "heading": "La langue officielle",
+          "body": "En RDC, le français est la langue officielle : c'est en français que se font toutes les communications et informations officielles, les textes de loi, l'administration, la justice et les médias nationaux."
+        },
+        {
+          "heading": "La langue de l'enseignement",
+          "body": "Le français est aussi la langue de l'enseignement : toutes les matières scolaires sont enseignées en français. Une question essentielle s'impose alors : « Comment prétendre comprendre la matière enseignée alors qu'on n'a pas la moindre maîtrise de la langue dans laquelle ces matières sont enseignées ? »."
+        },
+        {
+          "heading": "Pourquoi maîtriser le français ?",
+          "body": "Maîtriser le français, c'est maîtriser la clé qui ouvre toutes les autres matières : sciences, histoire, philosophie, droit. C'est aussi la langue de l'emploi, de la diplomatie et de l'ouverture au monde francophone."
+        },
+        {
+          "heading": "Le mot du club",
+          "body": "C'est cette conviction qui a poussé notre fondateur à créer ce club : permettre à chacun — enfant, adolescent, jeune ou adulte — de maîtriser le français avec simplicité, pour mieux comprendre, apprendre et réussir."
+        }
+      ],
+      "exercises": [
+        {
+          "question": "Quel est le statut du français en RDC ?",
+          "answer": "Langue officielle",
+          "options": [
+            "Langue officielle",
+            "Langue régionale",
+            "Langue étrangère"
+          ],
+          "solved": true
+        },
+        {
+          "question": "Dans quelle langue se fait l'enseignement en RDC ?",
+          "answer": "Le français",
+          "options": [
+            "Le français",
+            "Le lingala",
+            "L'anglais"
+          ],
+          "solved": true
+        },
+        {
+          "question": "Pourquoi maîtriser le français est-il essentiel ?",
+          "answer": "C'est la langue de l'enseignement et des matières",
+          "options": [
+            "C'est la langue de l'enseignement et des matières",
+            "Ce n'est pas important",
+            "Uniquement pour voyager"
+          ],
+          "solved": true
+        }
+      ],
+      "games": [],
+      "published": true
+    },
+    {
+      "id": "fp01",
+      "subject_id": "fp",
+      "level": "Débutant",
+      "title": "Se présenter sans complexe",
+      "type": "text",
+      "media_urls": [],
+      "sections": [
+        {
+          "heading": "Objectif",
+          "body": "Apprendre à se présenter (nom, âge, ville, profession) et à saluer en français courant."
+        },
+        {
+          "heading": "Dialogue modèle",
+          "body": "— Bonjour, je m'appelle Marie. Et toi ?\n— Bonjour, moi c'est Jean.\n— Tu viens d'où ?\n— Je viens de Kinshasa.\n— Enchanté !"
+        },
+        {
+          "heading": "Leçon du jour — Vérbs essentiels",
+          "body": "s'appeler, venir de, être. Exemple : Je m'appelle… / Je viens de… / Je suis congolais."
+        },
+        {
+          "heading": "Prononciation",
+          "body": "Répétez : bon-jour, en-chan-té, KIN-sha-sa. Insistez sur la liaison : 'Enchanté !'."
+        }
+      ],
+      "exercises": [
+        {
+          "question": "Complétez : « ………, je m'appelle Paul. »",
+          "answer": "Bonjour",
+          "options": [
+            "Bonjour",
+            "Au revoir",
+            "Merci"
+          ],
+          "solved": true
+        },
+        {
+          "question": "Comment demande-t-on la provenance ?",
+          "answer": "Tu viens d'où ?",
+          "options": [
+            "Tu viens d'où ?",
+            "Quel âge as-tu ?",
+            "Où habites-tu ?"
+          ],
+          "solved": true
+        },
+        {
+          "question": "Sujet d'exercice non résolu : écrivez 3 phrases de présentation.",
+          "answer": "Réponse libre (s'entraîner oralement)",
+          "options": [
+            "Réponse libre (s'entraîner oralement)"
+          ],
+          "solved": false
+        }
+      ],
+      "games": [
+        "quiz-fp",
+        "memory-bonjour"
+      ],
+      "published": true
+    },
+    {
+      "id": "fp02",
+      "subject_id": "fp",
+      "level": "Débutant",
+      "title": "Leçon du jour : les salutations illustrées",
+      "type": "image",
+      "media_urls": [
+        "img/fp_salutations.png"
+      ],
+      "sections": [
+        {
+          "heading": "Illustration",
+          "body": "Observez l'image : Bonjour, Bonsoir, Salut, Au revoir, À bientôt."
+        },
+        {
+          "heading": "Règle",
+          "body": "Bonjour le matin et l'après-midi ; Bonsoir le soir ; Salut (familier)."
+        },
+        {
+          "heading": "Exercice",
+          "body": "Associez chaque moment de la journée au bon salut."
+        }
+      ],
+      "exercises": [
+        {
+          "question": "Quel salut pour le soir ?",
+          "answer": "Bonsoir",
+          "options": [
+            "Bonsoir",
+            "Bonjour",
+            "Bonne nuit"
+          ],
+          "solved": true
+        },
+        {
+          "question": "Exercice non résolu : dialogue de 4 répliques entre deux amis.",
+          "answer": "Libre",
+          "options": [
+            "Libre"
+          ],
+          "solved": false
+        }
+      ],
+      "games": [
+        "quiz-fp"
+      ],
+      "published": true
+    },
+    {
+      "id": "fp03",
+      "subject_id": "fp",
+      "level": "Intermédiaire",
+      "title": "Débat : le français au quotidien",
+      "type": "text",
+      "media_urls": [],
+      "sections": [
+        {
+          "heading": "Objectif",
+          "body": "Savoir donner son avis, argumenter et répondre poliment."
+        },
+        {
+          "heading": "Expressions utiles",
+          "body": "À mon avis… / Je pense que… / Je ne suis pas d'accord parce que… / D'accord, mais…"
+        },
+        {
+          "heading": "Sujet du jour",
+          "body": "« Faut-il parler français à la maison ? » — préparez trois arguments pour et trois contre."
+        }
+      ],
+      "exercises": [
+        {
+          "question": "Quelle expression introduit un désaccord ?",
+          "answer": "Je ne suis pas d'accord parce que",
+          "options": [
+            "Je ne suis pas d'accord parce que",
+            "Je pense que",
+            "À mon avis"
+          ],
+          "solved": true
+        }
+      ],
+      "games": [
+        "team-debat"
+      ],
+      "published": true
+    },
+    {
+      "id": "fp04",
+      "subject_id": "fp",
+      "level": "Tous",
+      "title": "Histoire et conte illustré : le lièvre et la tortue",
+      "type": "image",
+      "media_urls": [
+        "img/fp_conte_lievre.png"
+      ],
+      "sections": [
+        {
+          "heading": "Conte",
+          "body": "Autrefois, le lièvre se moquait de la lenteur de la tortue. Elle le défia à une course. Tandis qu'il courait trop vite et se reposait, la tortue avançait sans s'arrêter… et gagna !"
+        },
+        {
+          "heading": "Morale",
+          "body": "« Rien ne sert de courir ; il faut partir à point. »"
+        },
+        {
+          "heading": "Vocabulaire",
+          "body": "se moquer, défier, l'orgueil, la persévérance."
+        }
+      ],
+      "exercises": [
+        {
+          "question": "Qui a gagné la course ?",
+          "answer": "La tortue",
+          "options": [
+            "La tortue",
+            "Le lièvre"
+          ],
+          "solved": true
+        },
+        {
+          "question": "Exercice non résolu : racontez le conte en 5 phrases.",
+          "answer": "Libre",
+          "options": [
+            "Libre"
+          ],
+          "solved": false
+        }
+      ],
+      "games": [
+        "memory-bonjour"
+      ],
+      "published": true
+    },
+    {
+      "id": "fe01",
+      "subject_id": "fe",
+      "level": "Débutant",
+      "title": "L'accord sujet-verbe",
+      "type": "text",
+      "media_urls": [],
+      "sections": [
+        {
+          "heading": "Règle",
+          "body": "Le verbe s'accorde avec le sujet. Singulier → -e/-s ; pluriel → -nt."
+        },
+        {
+          "heading": "Exemples",
+          "body": "Il mange / Ils mangent. Elle chante / Elles chantent."
+        },
+        {
+          "heading": "Attention aux pièges",
+          "body": "Le sujet peut être éloigné : « Les enfants, dans la cour, jouent. »"
+        }
+      ],
+      "exercises": [
+        {
+          "question": "Conjuguez : « Elles (chanter) ___ »",
+          "answer": "chantent",
+          "options": [
+            "chantent",
+            "chante",
+            "chantons"
+          ],
+          "solved": true
+        },
+        {
+          "question": "« Il (finir) ___ son travail. »",
+          "answer": "finit",
+          "options": [
+            "finit",
+            "finissent",
+            "finissons"
+          ],
+          "solved": true
+        },
+        {
+          "question": "Exercice non résolu : 5 phrases à rédiger.",
+          "answer": "Libre",
+          "options": [
+            "Libre"
+          ],
+          "solved": false
+        }
+      ],
+      "games": [
+        "quiz-accord"
+      ],
+      "published": true
+    },
+    {
+      "id": "fe02",
+      "subject_id": "fe",
+      "level": "Intermédiaire",
+      "title": "La concordance des temps",
+      "type": "text",
+      "media_urls": [],
+      "sections": [
+        {
+          "heading": "Règle principale",
+          "body": "Après un verbe au passé, le subjonctif/imparfait s'emploie différemment. « Je pensais qu'il viendrait. »"
+        },
+        {
+          "heading": "Tableau",
+          "body": "Présent → futur simple. Imparfait → conditionnel présent."
+        }
+      ],
+      "exercises": [
+        {
+          "question": "« Il disait qu'il (venir) ___ le lendemain. »",
+          "answer": "viendrait",
+          "options": [
+            "viendrait",
+            "vient",
+            "viendra"
+          ],
+          "solved": true
+        }
+      ],
+      "games": [
+        "quiz-accord"
+      ],
+      "published": true
+    },
+    {
+      "id": "pro01",
+      "subject_id": "pro",
+      "level": "Professionnel",
+      "title": "Rédiger un CV moderne",
+      "type": "text",
+      "media_urls": [],
+      "sections": [
+        {
+          "heading": "Structure",
+          "body": "État civil, titre, expérience (du plus récent au plus ancien), formation, compétences, langues."
+        },
+        {
+          "heading": "Conseil",
+          "body": "Verbes d'action : réaliser, coordonner, concevoir, encadrer, négocier."
+        },
+        {
+          "heading": "Exemple de ligne",
+          "body": "2023-2026 · Coordonnateur pédagogique — gestion d'une équipe de 8 enseignants."
+        }
+      ],
+      "exercises": [
+        {
+          "question": "Quel verbe d'action convient pour une fonction de management ?",
+          "answer": "encadrer",
+          "options": [
+            "encadrer",
+            "manger",
+            "chanter"
+          ],
+          "solved": true
+        },
+        {
+          "question": "Exercice non résolu : rédigez 3 lignes d'expérience pour votre CV.",
+          "answer": "Libre",
+          "options": [
+            "Libre"
+          ],
+          "solved": false
+        }
+      ],
+      "games": [
+        "quiz-cv"
+      ],
+      "published": true
+    },
+    {
+      "id": "pro02",
+      "subject_id": "pro",
+      "level": "Professionnel",
+      "title": "Réussir l'entretien d'embauche",
+      "type": "text",
+      "media_urls": [],
+      "sections": [
+        {
+          "heading": "Préparation",
+          "body": "Renseignez-vous sur l'entreprise. Préparez la réponse à « Parlez-moi de vous » (2 minutes)."
+        },
+        {
+          "heading": "Questions fréquentes",
+          "body": "Vos forces ? Vos faiblesses ? Pourquoi nous ? Où vous voyez-vous dans 5 ans ?"
+        },
+        {
+          "heading": "Savoir-faire",
+          "body": "Tenez-vous droit, regardez votre interlocuteur, remerciez à la fin."
+        }
+      ],
+      "exercises": [
+        {
+          "question": "Que faut-il préparer en premier ?",
+          "answer": "Se renseigner sur l'entreprise",
+          "options": [
+            "Se renseigner sur l'entreprise",
+            "Dormir",
+            "Acheter un costume"
+          ],
+          "solved": true
+        }
+      ],
+      "games": [
+        "quiz-cv"
+      ],
+      "published": true
+    },
+    {
+      "id": "lat01",
+      "subject_id": "lat",
+      "level": "1ère",
+      "title": "Les 5 déclinaisons du latin",
+      "type": "text",
+      "media_urls": [],
+      "sections": [
+        {
+          "heading": "Introduction",
+          "body": "Le latin possède 6 cas : nominatif, vocatif, accusatif, génitif, datif, ablatif."
+        },
+        {
+          "heading": "1re déclinaison (rosa)",
+          "body": "rosa, rosae, rosam, rosae, rosa ; pluriel : rosae, rosae, rosas, rosarum, rosis, rosis."
+        },
+        {
+          "heading": "2e déclinaison (dominus)",
+          "body": "dominus, domine, dominum, domini, domino, domino."
+        },
+        {
+          "heading": "Astuce",
+          "body": "Le génitif singulier indique la déclinaison : -ae (1re), -i (2e), -is (3e)."
+        }
+      ],
+      "exercises": [
+        {
+          "question": "À quelle déclinaison appartient « puella, puellae » ?",
+          "answer": "1re déclinaison",
+          "options": [
+            "1re déclinaison",
+            "2e",
+            "3e"
+          ],
+          "solved": true
+        },
+        {
+          "question": "Cas du sujet ?",
+          "answer": "Nominatif",
+          "options": [
+            "Nominatif",
+            "Accusatif",
+            "Ablatif"
+          ],
+          "solved": true
+        }
+      ],
+      "games": [
+        "quiz-latin"
+      ],
+      "published": true
+    },
+    {
+      "id": "lat02",
+      "subject_id": "lat",
+      "level": "2ème",
+      "title": "Le verbe esse (être)",
+      "type": "text",
+      "media_urls": [],
+      "sections": [
+        {
+          "heading": "Présent de l'indicatif",
+          "body": "sum, es, est, sumus, estis, sunt."
+        },
+        {
+          "heading": "Imparfait",
+          "body": "eram, eras, erat, eramus, eratis, erant."
+        },
+        {
+          "heading": "Futur",
+          "body": "ero, eris, erit, erimus, eritis, erunt."
+        }
+      ],
+      "exercises": [
+        {
+          "question": "3e personne du pluriel du présent de esse ?",
+          "answer": "sunt",
+          "options": [
+            "sunt",
+            "erant",
+            "ero"
+          ],
+          "solved": true
+        }
+      ],
+      "games": [
+        "quiz-latin"
+      ],
+      "published": true
+    },
+    {
+      "id": "lat03",
+      "subject_id": "lat",
+      "level": "3ème",
+      "title": "César : les Commentaires sur la Guerre des Gaules",
+      "type": "text",
+      "media_urls": [],
+      "sections": [
+        {
+          "heading": "Texte",
+          "body": "Gallia est omnis divisa in partes tres — la Gaule est tout entière divisée en trois parties."
+        },
+        {
+          "heading": "Analyse",
+          "body": "Divisa (participe parfait), partes (3e déclinaison), tres (invariable au nominatif/accusatif)."
+        },
+        {
+          "heading": "Vocabulaire",
+          "body": "omnis : tout ; divido : diviser ; tres : trois."
+        }
+      ],
+      "exercises": [
+        {
+          "question": "Traduisez « divisa »",
+          "answer": "divisée (participe parfait)",
+          "options": [
+            "divisée (participe parfait)",
+            "trois",
+            "gaule"
+          ],
+          "solved": true
+        }
+      ],
+      "games": [
+        "quiz-latin"
+      ],
+      "published": true
+    },
+    {
+      "id": "lat04",
+      "subject_id": "lat",
+      "level": "4ème",
+      "title": "Cicéron : l'éloquence",
+      "type": "text",
+      "media_urls": [],
+      "sections": [
+        {
+          "heading": "Cicéron",
+          "body": "Orateur et homme politique romain, modèle d'éloquence. Ses discours : les Catilinaires."
+        },
+        {
+          "heading": "Citation",
+          "body": "« Historia magistra vitae » — l'histoire est le maître de la vie."
+        }
+      ],
+      "exercises": [
+        {
+          "question": "Que signifie « Historia magistra vitae » ?",
+          "answer": "L'histoire est le maître de la vie",
+          "options": [
+            "L'histoire est le maître de la vie",
+            "Bonjour",
+            "La force"
+          ],
+          "solved": true
+        }
+      ],
+      "games": [
+        "quiz-latin"
+      ],
+      "published": true
+    },
+    {
+      "id": "fig01",
+      "subject_id": "fig",
+      "level": "Tous",
+      "title": "Les figures de style : comparaison, métaphore, métonymie",
+      "type": "text",
+      "media_urls": [],
+      "sections": [
+        {
+          "heading": "Comparaison",
+          "body": "« Il est fort comme un lion. » (outil de comparaison : comme)"
+        },
+        {
+          "heading": "Métaphore",
+          "body": "« Cet homme est un lion. » (sans outil de comparaison)"
+        },
+        {
+          "heading": "Métonymie",
+          "body": "« Boire un verre » (le contenant pour le contenu)."
+        }
+      ],
+      "exercises": [
+        {
+          "question": "« Elle a une voix de cristal » est une…",
+          "answer": "métaphore",
+          "options": [
+            "métaphore",
+            "comparaison",
+            "métonymie"
+          ],
+          "solved": true
+        },
+        {
+          "question": "Identifiez la figure dans « Il a bu une bouteille entière ».",
+          "answer": "métonymie",
+          "options": [
+            "métonymie",
+            "comparaison",
+            "hyperbole"
+          ],
+          "solved": true
+        }
+      ],
+      "games": [
+        "quiz-figures"
+      ],
+      "published": true
+    },
+    {
+      "id": "fig02",
+      "subject_id": "fig",
+      "level": "Tous",
+      "title": "Hyperbole, antithèse, oxymore, personnification",
+      "type": "text",
+      "media_urls": [],
+      "sections": [
+        {
+          "heading": "Hyperbole",
+          "body": "« Je meurs de faim. » (exagération)"
+        },
+        {
+          "heading": "Antithèse",
+          "body": "« Je vis, je meurs » (opposition de deux termes)"
+        },
+        {
+          "heading": "Oxymore",
+          "body": "« Un silence assourdissant » (alliance de contraires)"
+        },
+        {
+          "heading": "Personnification",
+          "body": "« Le vent chante » (attribuer des actions humaines à une chose)"
+        }
+      ],
+      "exercises": [
+        {
+          "question": "« Cette attente interminable » est une…",
+          "answer": "hyperbole",
+          "options": [
+            "hyperbole",
+            "oxymore",
+            "métaphore"
+          ],
+          "solved": true
+        }
+      ],
+      "games": [
+        "quiz-figures"
+      ],
+      "published": true
+    },
+    {
+      "id": "ex01",
+      "subject_id": "exetat",
+      "level": "Tous",
+      "title": "La dissertation : méthode",
+      "type": "text",
+      "media_urls": [],
+      "sections": [
+        {
+          "heading": "Plan",
+          "body": "Introduction (amener, poser, annoncer), développement (2 ou 3 parties), conclusion (résumer + ouverture)."
+        },
+        {
+          "heading": "Plan dialectique",
+          "body": "Thèse / Antithèse / Synthèse."
+        },
+        {
+          "heading": "Cotation",
+          "body": "Fond (12 pts), forme (5 pts), présentation (3 pts)."
+        }
+      ],
+      "exercises": [
+        {
+          "question": "Combien de parties un plan dialectique comprend-il ?",
+          "answer": "3",
+          "options": [
+            "3",
+            "2",
+            "4"
+          ],
+          "solved": true
+        },
+        {
+          "question": "Sujet non résolu : dissertation « Le travail est-il une valeur ? »",
+          "answer": "Libre",
+          "options": [
+            "Libre"
+          ],
+          "solved": false
+        }
+      ],
+      "games": [
+        "quiz-exetat"
+      ],
+      "published": true
+    },
+    {
+      "id": "ex02",
+      "subject_id": "exetat",
+      "level": "Tous",
+      "title": "Remplissage d'items : QCM, vrai/faux, association",
+      "type": "text",
+      "media_urls": [],
+      "sections": [
+        {
+          "heading": "QCM",
+          "body": "Cochez la ou les bonnes réponses. Lisez tout avant de répondre."
+        },
+        {
+          "heading": "Vrai/Faux",
+          "body": "Justifiez votre réponse si demandé."
+        },
+        {
+          "heading": "Association",
+          "body": "Reliez chaque élément de la colonne A à la colonne B."
+        },
+        {
+          "heading": "Astuce",
+          "body": "Gérez votre temps : une case = une réponse, pas de rature."
+        }
+      ],
+      "exercises": [
+        {
+          "question": "En association, on…",
+          "answer": "relie les éléments des deux colonnes",
+          "options": [
+            "relie les éléments des deux colonnes",
+            "rature",
+            "saute"
+          ],
+          "solved": true
+        }
+      ],
+      "games": [
+        "quiz-exetat"
+      ],
+      "published": true
+    },
+    {
+      "id": "ph01",
+      "subject_id": "philo",
+      "level": "Tous",
+      "title": "Socrate, Platon, Descartes",
+      "type": "text",
+      "media_urls": [],
+      "sections": [
+        {
+          "heading": "Socrate",
+          "body": "« Connais-toi toi-même. » La maïeutique : accoucher les esprits par le questionnement."
+        },
+        {
+          "heading": "Platon",
+          "body": "Le monde des Idées, la caverne, l'idéal de justice."
+        },
+        {
+          "heading": "Descartes",
+          "body": "« Je pense, donc je suis. » Le doute méthodique."
+        }
+      ],
+      "exercises": [
+        {
+          "question": "Qui a écrit « Je pense, donc je suis » ?",
+          "answer": "Descartes",
+          "options": [
+            "Descartes",
+            "Socrate",
+            "Platon"
+          ],
+          "solved": true
+        },
+        {
+          "question": "La maïeutique est une méthode de…",
+          "answer": "questionnement",
+          "options": [
+            "questionnement",
+            "dissertation",
+            "calcul"
+          ],
+          "solved": true
+        }
+      ],
+      "games": [
+        "quiz-philo"
+      ],
+      "published": true
+    },
+    {
+      "id": "ph02",
+      "subject_id": "philo",
+      "level": "Tous",
+      "title": "La sagesse africaine : Lumumba et Kagamé",
+      "type": "text",
+      "media_urls": [],
+      "sections": [
+        {
+          "heading": "Patrice Lumumba",
+          "body": "Figure de la liberté et de la dignité africaines. Discours : « L'Afrique écrira sa propre histoire. »"
+        },
+        {
+          "heading": "Kagamé",
+          "body": "Philosophe de la sagesse africaine et de l'ontologie."
+        },
+        {
+          "heading": "Pensée",
+          "body": "L'homme africain vit en harmonie avec la communauté et la nature."
+        }
+      ],
+      "exercises": [
+        {
+          "question": "Quelle figure de la liberté africaine est citée ?",
+          "answer": "Lumumba",
+          "options": [
+            "Lumumba",
+            "César",
+            "Socrate"
+          ],
+          "solved": true
+        }
+      ],
+      "games": [
+        "quiz-philo"
+      ],
+      "published": true
+    },
+    {
+      "id": "li01",
+      "subject_id": "litt",
+      "level": "Tous",
+      "title": "La négritude : Césaire et Senghor",
+      "type": "text",
+      "media_urls": [],
+      "sections": [
+        {
+          "heading": "Définition",
+          "body": "La négritude : la reconnaissance de la valeur de la culture noire africaine."
+        },
+        {
+          "heading": "Césaire",
+          "body": "« Cahier d'un retour au pays natal ». Négritude comme prise de conscience."
+        },
+        {
+          "heading": "Senghor",
+          "body": "« Éthiopiques ». La négritude comme émotion et civilisation."
+        }
+      ],
+      "exercises": [
+        {
+          "question": "Qui a écrit « Cahier d'un retour au pays natal » ?",
+          "answer": "Aimé Césaire",
+          "options": [
+            "Aimé Césaire",
+            "Senghor",
+            "Lumumba"
+          ],
+          "solved": true
+        }
+      ],
+      "games": [
+        "quiz-litterature"
+      ],
+      "published": true
+    },
+    {
+      "id": "li02",
+      "subject_id": "litt",
+      "level": "Tous",
+      "title": "Auteurs congolais : analyse d'une œuvre",
+      "type": "text",
+      "media_urls": [],
+      "sections": [
+        {
+          "heading": "Contexte",
+          "body": "La littérature congolaise mêle tradition orale et écriture moderne."
+        },
+        {
+          "heading": "Analyse",
+          "body": "Repérez le thème, les personnages, la morale, et les figures de style employées."
+        }
+      ],
+      "exercises": [
+        {
+          "question": "Exercice non résolu : analysez le personnage principal d'un roman congolais de votre choix.",
+          "answer": "Libre",
+          "options": [
+            "Libre"
+          ],
+          "solved": false
+        }
+      ],
+      "games": [
+        "quiz-litterature"
+      ],
+      "published": true
+    }
+  ],
+  "games": [
+    {
+      "id": "quiz-fp",
+      "name": "Quiz Français parlé",
+      "type": "quiz",
+      "config": {
+        "questions": [
+          {
+            "q": "« Bonjour » se dit…",
+            "a": "le matin/l'après-midi",
+            "opts": [
+              "le matin/l'après-midi",
+              "le soir",
+              "la nuit"
+            ]
+          },
+          {
+            "q": "« Je viens de… » exprime…",
+            "a": "la provenance",
+            "opts": [
+              "la provenance",
+              "l'âge",
+              "la couleur"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "memory-bonjour",
+      "name": "Mémory des salutations",
+      "type": "memory",
+      "config": {
+        "pairs": [
+          "Bonjour",
+          "Bonsoir",
+          "Salut",
+          "Au revoir",
+          "À bientôt",
+          "Merci"
+        ]
+      }
+    },
+    {
+      "id": "quiz-accord",
+      "name": "Quiz Accords",
+      "type": "quiz",
+      "config": {
+        "questions": [
+          {
+            "q": "Ils (manger) ___.",
+            "a": "mangent",
+            "opts": [
+              "mangent",
+              "mange",
+              "mangeons"
+            ]
+          },
+          {
+            "q": "Elle (être) ___ belle.",
+            "a": "est",
+            "opts": [
+              "est",
+              "sont",
+              "es"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "team-debat",
+      "name": "Débat en équipe (arbitré)",
+      "type": "team",
+      "config": {
+        "role": "Les équipes argumentent ; l'admin arbitre et donne des points."
+      }
+    },
+    {
+      "id": "quiz-cv",
+      "name": "Quiz Emploi",
+      "type": "quiz",
+      "config": {
+        "questions": [
+          {
+            "q": "Verbe d'action pour manager ?",
+            "a": "encadrer",
+            "opts": [
+              "encadrer",
+              "courir",
+              "dormir"
+            ]
+          },
+          {
+            "q": "Au CV, l'expérience se classe…",
+            "a": "du récent à l'ancien",
+            "opts": [
+              "du récent à l'ancien",
+              "de l'ancien au récent",
+              "par ordre alphabétique"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "quiz-latin",
+      "name": "Quiz Latin",
+      "type": "quiz",
+      "config": {
+        "questions": [
+          {
+            "q": "sum, es, est → traduction",
+            "a": "je suis, tu es, il est",
+            "opts": [
+              "je suis, tu es, il est",
+              "j'étais",
+              "je serai"
+            ]
+          },
+          {
+            "q": "Cas du sujet en latin ?",
+            "a": "nominatif",
+            "opts": [
+              "nominatif",
+              "accusatif",
+              "ablatif"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "quiz-figures",
+      "name": "Quiz Figures de style",
+      "type": "quiz",
+      "config": {
+        "questions": [
+          {
+            "q": "« Il est comme un lion » = ?",
+            "a": "comparaison",
+            "opts": [
+              "comparaison",
+              "métaphore",
+              "métonymie"
+            ]
+          },
+          {
+            "q": "« Un silence assourdissant » = ?",
+            "a": "oxymore",
+            "opts": [
+              "oxymore",
+              "hyperbole",
+              "métaphore"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "quiz-exetat",
+      "name": "Quiz Examens d'État",
+      "type": "quiz",
+      "config": {
+        "questions": [
+          {
+            "q": "Plan dialectique = ?",
+            "a": "thèse/antithèse/synthèse",
+            "opts": [
+              "thèse/antithèse/synthèse",
+              "thèse/synthèse",
+              "intro/conclusion"
+            ]
+          },
+          {
+            "q": "En QCM, on…",
+            "a": "coche les bonnes réponses",
+            "opts": [
+              "coche les bonnes réponses",
+              "rature",
+              "écrit un roman"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "quiz-philo",
+      "name": "Quiz Philosophie",
+      "type": "quiz",
+      "config": {
+        "questions": [
+          {
+            "q": "« Je pense, donc je suis » = ?",
+            "a": "Descartes",
+            "opts": [
+              "Descartes",
+              "Platon",
+              "Socrate"
+            ]
+          },
+          {
+            "q": "Sagesse africaine : Lumumba ou Kagamé ?",
+            "a": "Les deux",
+            "opts": [
+              "Les deux",
+              "Seulement Lumumba",
+              "Seulement Kagamé"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "quiz-litterature",
+      "name": "Quiz Littérature",
+      "type": "quiz",
+      "config": {
+        "questions": [
+          {
+            "q": "« Cahier d'un retour au pays natal » = ?",
+            "a": "Césaire",
+            "opts": [
+              "Césaire",
+              "Senghor",
+              "Kagamé"
+            ]
+          },
+          {
+            "q": "La négritude célèbre…",
+            "a": "la culture noire",
+            "opts": [
+              "la culture noire",
+              "la grammaire",
+              "le sport"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "scrabble-lettres",
+      "name": "Mots croisés (Scrabble) — Français",
+      "type": "scrabble",
+      "config": {
+        "letters": "ABCDEF",
+        "mots": [
+          "bateau",
+          "fable",
+          "école"
+        ]
+      }
+    }
+  ],
+  "settings": {
+    "club_name": "Club des amis de Molière et Grévisse",
+    "lecon_du_jour": {
+      "id": "fp02"
+    },
+    "founder": {
+      "name": "Daniel ONEMA",
+      "photo": "img/fondateur_daniel_onema.png",
+      "role": "Fondateur du Club des amis de Molière et Grévisse",
+      "message": "J'ai eu le privilège d'acquérir, au fil des années, des connaissances et des savoirs que je considère comme un bien précieux à partager. Mon rêve, en initiant ce club et cette application, est de transmettre ce que j'ai acquis de la manière la plus simple et la plus accessible possible, à toutes les personnes qui en ont le désir, de commun accord avec mes collaborateurs. Car je suis convaincu que le savoir ne prend tout son sens que lorsqu'il se partage, et qu'il peut transformer des vies.",
+      "galerie": [
+        "img/galerie/fondateur_01.jpg",
+        "img/galerie/fondateur_02.jpg",
+        "img/galerie/fondateur_03.jpg",
+        "img/galerie/fondateur_04.jpg",
+        "img/galerie/fondateur_05.jpg",
+        "img/galerie/fondateur_06.jpg",
+        "img/galerie/fondateur_07.jpg",
+        "img/galerie/fondateur_08.jpg",
+        "img/galerie/fondateur_09.jpg",
+        "img/galerie/fondateur_10.jpg",
+        "img/galerie/fondateur_11.jpg",
+        "img/galerie/fondateur_12.jpg"
+      ],
+      "photo_accueil": "img/fondateur_daniel_onema.png"
+    }
+  }
+}
+# 🚀 Guide d'hébergement — Club Molière & Grévisse
+
+Ce guide vous explique comment rendre l'application **accessible à tous, de façon durable**, en la mettant en ligne sur un serveur public. Une fois en ligne, toute personne avec le lien peut l'ouvrir et l'installer sur son téléphone.
+
+---
+
+## 🎯 Les 3 grandes étapes (résumé)
+
+```
+1. Créer un compte sur un hébergeur (gratuit ou payant)
+2. Mettre le dossier "deploy/" en ligne
+3. Recevoir l'URL publique → la partager (ou reconstruire l'APK avec cette URL)
+```
+
+---
+
+## 📦 Dossier à déployer : `deploy/`
+
+Le dossier **`deploy/`** contient tout le nécessaire (serveur + application web + données de démarrage). C'est ce dossier qu'il faut envoyer sur l'hébergeur.
+
+Contenu :
+```
+deploy/
+├── server.py          # le serveur (à lancer)
+├── requirements.txt   # les dépendances Python
+├── db.json            # contenu (matières, leçons, jeux)
+├── accounts.json      # comptes apprenants + paiements
+├── progress.json      # progression des apprenants
+├── static/            # l'application web (interface)
+└── Procfile           # pour les hébergeurs type Render/Railway
+```
+
+> ⚠️ **`static/uploads/` et `static/video/`** : sur un vrai serveur, vérifiez que le dossier `uploads` est **accessible en écriture** (l'admin y met ses fichiers audio/vidéo/images).
+
+---
+
+## ☁️ Option 1 — Hébergeur gratuit (recommandé pour commencer)
+
+### Render (gratuit, simple, 750 h/mois)
+1. Créez un compte sur **render.com**.
+2. Cliquez **"New" → "Web Service"**.
+3. Connectez votre dépôt (GitHub/GitLab) **ou** choisissez "Upload" / utilisez le **Blueprint**.
+4. Réglages :
+   - **Build Command** : `pip install -r requirements.txt`
+   - **Start Command** : `gunicorn -w 2 -b 0.0.0.0:8080 server:app`
+   - **Port** : `8080`
+5. Déployez → Render vous donne une URL publique du type `https://club-moliere.onrender.com`.
+6. **Activez HTTPS** (déjà actif sur Render) → c'est indispensable pour le service worker et l'installation PWA.
+
+> Sur Render, les fichiers de données (`db.json`, `accounts.json`) sont **volatils** sur le plan gratuit (réinitialisés à chaque redéploiement). Pour conserver les données, préférez un **disque (disk)** Render ou un **VPS**.
+
+### Railway (gratuit pour démarrer)
+1. Compte sur **railway.app**.
+2. "New Project" → "Deploy from GitHub" (ou utilisez la CLI).
+3. Indiquez `pip install -r requirements.txt` comme build, et le port `8080`.
+
+---
+
+## 🖥️ Option 2 — Petit VPS (recommandé pour la PÉRENNITÉ)
+
+Un VPS (machine virtuelle dédiée) est la **meilleure solution durable** : vos données restent, vous gardez le contrôle, et vous pouvez y faire tourner l'application **24 h/24, tous les jours**. Coût : environ **4 à 6 €/mois** (Hetzner, Contabo, OVH, DigitalOcean…).
+
+### Étapes (Ubuntu/Debian)
+```bash
+# 1. Installer Python + outils
+sudo apt update
+sudo apt install -y python3 python3-pip python3-venv git nginx
+
+# 2. Copier le dossier deploy/ sur le serveur
+#    (via SCP, git, ou un gestionnaire de fichiers)
+
+# 3. Créer un environnement virtuel et installer les dépendances
+cd deploy
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+
+# 4. Tester que le serveur démarre
+gunicorn -w 2 -b 127.0.0.1:8080 server:app
+
+# 5. (Optionnel) Installer en service permanent avec systemd
+sudo nano /etc/systemd/system/club.service
+```
+
+Contenu de `/etc/systemd/system/club.service` :
+```
+[Unit]
+Description=Club Moliere et Grevisse
+After=network.target
+
+[Service]
+User=www-data
+WorkingDirectory=/chemin/vers/deploy
+ExecStart=/chemin/vers/deploy/venv/bin/gunicorn -w 2 -b 127.0.0.1:8080 server:app
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Puis :
+```bash
+sudo systemctl enable club
+sudo systemctl start club
+```
+
+### 6. Configurer Nginx (pour HTTPS + domaine)
+```nginx
+server {
+    listen 80;
+    server_name votre-domaine.com;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;          # WebSockets (compétitions)
+        proxy_set_header Connection "upgrade";
+    }
+}
+```
+Puis installez un certificat HTTPS gratuit avec **Certbot** :
+```bash
+sudo apt install -y certbot python3-certbot-nginx
+sudo certbot --nginx -d votre-domaine.com
+```
+
+---
+
+## 🔒 Le HTTPS est OBLIGATOIRE
+Sans HTTPS :
+- ❌ Le **service worker** (fonction hors-ligne) ne fonctionne pas.
+- ❌ L'**installation PWA** sur téléphone est bloquée.
+- ❌ Les **WebSockets** (compétitions temps réel) peuvent échouer.
+
+Render/Railway fournissent HTTPS automatiquement. Sur VPS, utilisez Certbot (gratuit).
+
+---
+
+## 📱 Après l'hébergement
+
+Une fois votre **URL publique** obtenue (ex. `https://club-moliere.onrender.com`) :
+
+### 1. Partagez le lien (le plus simple)
+Envoyez `https://votre-url` aux apprenants. Ils l'ouvrent sur Android/iPhone/PC et peuvent l'**installer** sur leur écran d'accueil.
+
+### 2. Reconstruisez l'APK Android avec votre URL
+```bash
+cd capacitor
+python3 build-web.py https://votre-url.com     # ← votre URL publique
+npx cap copy android
+cd android && ./gradlew assembleRelease
+# puis signer (voir README)
+```
+Le fichier `.apk` produit est alors prêt à distribuer (WhatsApp, e-mail, clé USB).
+
+---
+
+## 💾 Sauvegardes (pour la pérennité)
+
+Copiez régulièrement ces 3 fichiers — ce sont **vos données précieuses** :
+```bash
+cp db.json backup_db_$(date +%F).json
+cp accounts.json backup_accounts_$(date +%F).json
+cp progress.json backup_progress_$(date +%F).json
+```
+Et conservez précieusement le **keystore de signature** (`molievre-release.keystore`) — c'est la clé de vos futures mises à jour Android.
+
+---
+
+## ❓ Dépannage rapide
+
+| Problème | Solution |
+|---|---|
+| L'app se charge mais ne montre pas les leçons | Vérifier que `db.json` est présent et que `gunicorn` tourne |
+| Les images/audio ne s'affichent pas | Vérifier que `static/uploads/` est accessible en écriture |
+| Le hors-ligne / l'installation ne marche pas | Le HTTPS est-il actif ? |
+| La compétition ne se met pas à jour en direct | Vérifier le proxy WebSocket (Upgrade) dans Nginx |
+
+---
+
+**Résumé** : choisissez un **VPS** pour la durabilité, ou **Render/Railway** pour démarrer gratuitement. Le dossier `deploy/` est prêt. Dès que vous avez votre URL, je reconstruis l'APK.
+
+web: gunicorn -w 2 -b 0.0.0.0:8080 server:app
