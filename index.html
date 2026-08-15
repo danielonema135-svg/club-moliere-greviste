@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f172a">
+<meta name="description" content="Club des amis de Molière et Grévisse — leçons de français, latin, philosophie, littérature et jeux éducatifs, hors-ligne.">
+<title>Club Molière &amp; Grévisse</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" type="image/png" href="/static/img/icon-192.png">
+<link rel="apple-touch-icon" href="/static/img/icon-192.png">
+<link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+
+<!-- ===== SPLASH / écran d'accueil avec la publicité ===== -->
+<div id="splash" class="splash-screen">
+  <div class="splash-video-wrap">
+    <video id="splashVideo" muted playsinline loop preload="auto">
+      <source src="/static/video/pub.mp4" type="video/mp4">
+    </video>
+  </div>
+  <div class="splash-top">
+    <span class="splash-brand">🏛️ Molière &amp; Grévisse</span>
+    <div class="splash-actions">
+      <button id="splashSound" class="splash-btn">🔇</button>
+      <button id="splashSkip" class="splash-btn">Passer ⏭</button>
+    </div>
+  </div>
+  <div class="splash-loading"><span>Chargement du club…</span></div>
+</div>
+
+<div id="offline-banner" class="offline-banner hidden">📴 Mode hors-ligne — leçons enregistrées disponibles.</div>
+
+<header class="app-header">
+  <div class="brand">
+    <div class="logo">🏛️</div>
+    <div>
+      <div class="brand-name">Molière <span>&amp;</span> Grévisse</div>
+      <div class="brand-sub">Club des amis · Fondé par Daniel ONEMA</div>
+    </div>
+  </div>
+  <nav class="nav" id="mainnav">
+    <button class="nav-btn active" data-view="home">Accueil</button>
+    <button class="nav-btn" data-view="subjects">Matières</button>
+    <button class="nav-btn" data-view="games">Jeux</button>
+    <button class="nav-btn" data-view="comp">⚡ Compétition</button>
+    <button class="nav-btn" data-view="progress">📈 Mon progrès</button>
+    <button class="nav-btn" data-view="admin">Admin</button>
+  </nav>
+  <div class="install-wrap" style="display:flex;align-items:center;gap:8px">
+    <button id="accountBtn" class="account-btn">👤 Connexion</button>
+    <button id="installBtn" class="install-btn hidden">📲 Installer</button>
+  </div>
+</header>
+
+<main id="app" class="app"></main>
+
+<footer class="app-footer">
+  <p>© Club des amis de Molière et Grévisse — Français, Latin, Philosophie, Littérature &amp; jeux éducatifs.</p>
+  <p class="dim">Leçons modifiables par l'admin · impact immédiat sur toutes les applications installées.</p>
+</footer>
+
+<div id="modal" class="modal hidden"><div class="modal-box" id="modalBox"></div></div>
+
+<script src="/static/socket.io.min.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>
